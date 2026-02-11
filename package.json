@@ -1,0 +1,20 @@
+{
+	"name": "decimator",
+	"version": "1.0.0",
+	"description": "Obsidian plugin for automatic multi-decimal list indentation",
+	"main": "main.js",
+	"scripts": {
+		"dev": "node esbuild.config.mjs",
+		"build": "node esbuild.config.mjs production",
+		"typecheck": "tsc --noEmit --skipLibCheck"
+	},
+	"keywords": ["obsidian", "plugin", "list", "indentation", "outline"],
+	"license": "MIT",
+	"devDependencies": {
+		"@types/node": "^22.0.0",
+		"builtin-modules": "^4.0.0",
+		"esbuild": "^0.25.0",
+		"obsidian": "latest",
+		"typescript": "^5.7.0"
+	}
+}
