@@ -1,7 +1,7 @@
 {
 	"id": "decimator",
 	"name": "Decimator",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"minAppVersion": "1.5.0",
 	"description": "Automatically indents multi-decimal ordered lists (e.g., 1.1, 1.2, 1.2.1) to reflect hierarchical structure.",
 	"author": "Henry Condon",

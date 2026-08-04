@@ -1,6 +1,6 @@
 {
 	"name": "decimator",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"description": "Obsidian plugin for automatic multi-decimal list indentation",
 	"main": "main.js",
 	"scripts": {

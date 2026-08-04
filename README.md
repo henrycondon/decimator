@@ -19,7 +19,17 @@ Multi-decimal list numbering for [Obsidian](https://obsidian.md). Decimator mana
 - **Renumber and re-indent** command normalizes the whole file in one pass: closes numbering gaps (`1.1, 1.2, 1.4` → `1.1, 1.2, 1.3`) and fixes indentation.
 - Optional **trailing period** style (`1.1.` instead of `1.1`). Both styles are always recognized; the setting controls what Decimator writes.
 
-Two-segment numbers (`1.1`) are treated as top-level items and sit flush left. Plain markdown ordered lists (`1.`) are ignored entirely, so the two can coexist.
+By default, two-segment numbers (`1.1`) are treated as top-level items and sit flush left, and plain markdown ordered lists (`1.`) are ignored entirely, so the two can coexist. Enable **Top-level numbers** in settings to also manage single numbers (`1` or `1.`) as the level above `1.1`:
+
+```
+1 Introduction
+    1.1 Background
+    1.2 Scope
+        1.2.1 In scope
+2 Methods
+```
+
+Be aware that with this on, any line starting with a bare number is treated as a list item — including regular markdown ordered lists and prose like `2026 was a good year`.
 
 Lists are grouped into blocks: non-list text (headings, paragraphs) ends a block, while blank lines within a list do not. Renumbering anchors on the first item of each block, so a block that starts at `2.1` keeps its `2.x` prefix.
 
@@ -30,6 +40,7 @@ Lists are grouped into blocks: non-list text (headings, paragraphs) ends a block
 - **Auto-number on Enter** — toggle the Enter behavior.
 - **Auto-indent** — toggle indentation-fixing as you type.
 - **Trailing period** — write `1.1.` instead of `1.1`.
+- **Top-level numbers** — also manage single numbers (`1`, `1.`) as the level above `1.1`.
 
 ## Installation
 

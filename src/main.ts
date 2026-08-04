@@ -43,6 +43,13 @@ interface DecimatorSettings {
 
 	/** Write numbers with a trailing period: "1.1." instead of "1.1". */
 	trailingPeriod: boolean;
+
+	/**
+	 * Treat single top-level numbers ("1", "1.") as list items one level above
+	 * "1.1". When enabled, any line starting with a bare number is a list item —
+	 * including regular markdown ordered lists.
+	 */
+	topLevelNumbers: boolean;
 }
 
 const DEFAULT_SETTINGS: DecimatorSettings = {
@@ -51,6 +58,7 @@ const DEFAULT_SETTINGS: DecimatorSettings = {
 	autoNumberOnEnter: true,
 	autoIndent: true,
 	trailingPeriod: false,
+	topLevelNumbers: false,
 };
 
 // ─────────────────────────────────────────────────────────────────────
@@ -60,6 +68,9 @@ const DEFAULT_SETTINGS: DecimatorSettings = {
 /** Regex: optional leading whitespace, then 2+ dot-separated numbers, an optional trailing period, then a space (or end of line). */
 const DECIMAL_RE = /^(\s*)(\d+(?:\.\d+)+\.?)(\s.*)?$/;
 
+/** Same, but also accepts a single top-level number ("1" or "1."). */
+const DECIMAL_RE_WITH_SINGLE = /^(\s*)(\d+(?:\.\d+)*\.?)(\s.*)?$/;
+
 interface ParsedDecimal {
 	segments: number[];
 	textAfter: string;
@@ -68,9 +79,9 @@ interface ParsedDecimal {
 	rawNumber: string;
 }
 
-/** Parse a line of text to extract a multi-decimal number, or return null. */
-function parseDecimalNumber(lineText: string): ParsedDecimal | null {
-	const m = lineText.match(DECIMAL_RE);
+/** Parse a line of text to extract a decimal list number, or return null. */
+function parseDecimalNumber(lineText: string, includeTopLevel = false): ParsedDecimal | null {
+	const m = lineText.match(includeTopLevel ? DECIMAL_RE_WITH_SINGLE : DECIMAL_RE);
 	if (!m) return null;
 	return {
 		leadingWhitespace: m[1],
@@ -85,9 +96,14 @@ function formatDecimalNumber(segments: number[], trailingPeriod = false): string
 	return segments.join(".") + (trailingPeriod ? "." : "");
 }
 
-/** Depth = number of segments minus 2 — "1.1" is a top-level item. e.g. [1,2] → 0, [1,2,3] → 1 */
-function getDepth(segments: number[]): number {
-	return Math.max(0, segments.length - 2);
+/**
+ * Depth of an item. With top-level numbers enabled, "1" is depth 0 and "1.1"
+ * is depth 1; otherwise "1.1" is a top-level item at depth 0.
+ */
+function getDepth(segments: number[], settings: DecimatorSettings): number {
+	return settings.topLevelNumbers
+		? segments.length - 1
+		: Math.max(0, segments.length - 2);
 }
 
 /** Increment the last segment: [1,2,3] → [1,2,4] */
@@ -103,13 +119,15 @@ function demote(segments: number[]): number[] {
 }
 
 /** Build the indentation string for a given set of segments. */
-function indentForSegments(segments: number[], indentSize: number): string {
-	return " ".repeat(getDepth(segments) * indentSize);
+function indentForSegments(segments: number[], settings: DecimatorSettings): string {
+	return " ".repeat(getDepth(segments, settings) * settings.indentSize);
 }
 
-/** Build a full line from segments, text, and indent size. */
-function buildLine(segments: number[], textAfter: string, indentSize: number, trailingPeriod = false): string {
-	return indentForSegments(segments, indentSize) + formatDecimalNumber(segments, trailingPeriod) + textAfter;
+/** Build a full line from segments, text, and settings. */
+function buildLine(segments: number[], textAfter: string, settings: DecimatorSettings): string {
+	return indentForSegments(segments, settings)
+		+ formatDecimalNumber(segments, settings.trailingPeriod)
+		+ textAfter;
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -212,7 +230,7 @@ export default class DecimatorPlugin extends Plugin {
 		if (!sel.empty) return false;
 
 		const lineObj = state.doc.lineAt(sel.head);
-		const parsed = parseDecimalNumber(lineObj.text);
+		const parsed = parseDecimalNumber(lineObj.text, this.settings.topLevelNumbers);
 		if (!parsed) return false;
 
 		const hasContent = parsed.textAfter.trim().length > 0;
@@ -262,7 +280,7 @@ export default class DecimatorPlugin extends Plugin {
 		for (let i = afterLineNumber + 1; i <= doc.lines; i++) {
 			const line = doc.line(i);
 			if (line.text.trim().length === 0) continue; // blank lines don't end the list
-			const p = parseDecimalNumber(line.text);
+			const p = parseDecimalNumber(line.text, this.settings.topLevelNumbers);
 			if (!p) break;
 			if (p.segments.length < level) break; // left the parent's scope
 			if (!prefix.every((v, idx) => p.segments[idx] === v)) break; // different parent
@@ -292,17 +310,17 @@ export default class DecimatorPlugin extends Plugin {
 		const state = view.state;
 		const sel = state.selection.main;
 		const lineObj = state.doc.lineAt(sel.head);
-		const parsed = parseDecimalNumber(lineObj.text);
+		const parsed = parseDecimalNumber(lineObj.text, this.settings.topLevelNumbers);
 		if (!parsed) return false;
 
 		// Demote: append .1
 		const tp = this.settings.trailingPeriod;
 		const demoted = demote(parsed.segments);
-		const newLine = buildLine(demoted, parsed.textAfter, this.settings.indentSize, tp);
+		const newLine = buildLine(demoted, parsed.textAfter, this.settings);
 
 		// Compute new cursor position: keep it at the same relative offset from the number end
 		const oldNumberEnd = lineObj.from + parsed.leadingWhitespace.length + parsed.rawNumber.length;
-		const newIndent = indentForSegments(demoted, this.settings.indentSize);
+		const newIndent = indentForSegments(demoted, this.settings);
 		const newNumberEnd = lineObj.from + newIndent.length + formatDecimalNumber(demoted, tp).length;
 		const cursorOffset = sel.head - oldNumberEnd;
 		const newCursor = Math.max(newNumberEnd, newNumberEnd + cursorOffset);
@@ -324,11 +342,12 @@ export default class DecimatorPlugin extends Plugin {
 		const state = view.state;
 		const sel = state.selection.main;
 		const lineObj = state.doc.lineAt(sel.head);
-		const parsed = parseDecimalNumber(lineObj.text);
+		const parsed = parseDecimalNumber(lineObj.text, this.settings.topLevelNumbers);
 		if (!parsed) return false;
 
-		// Can't promote if already at minimum depth (2 segments)
-		if (parsed.segments.length <= 2) return false;
+		// Can't promote past the minimum depth (1 segment with top-level numbers, else 2)
+		const minSegments = this.settings.topLevelNumbers ? 1 : 2;
+		if (parsed.segments.length <= minSegments) return false;
 
 		// Remove last segment to get the target depth's prefix
 		const parentSegments = parsed.segments.slice(0, -1);
@@ -338,10 +357,10 @@ export default class DecimatorPlugin extends Plugin {
 		const promoted = this.findPromotedNumber(view, lineObj.number, targetDepth);
 
 		const tp = this.settings.trailingPeriod;
-		const newLine = buildLine(promoted, parsed.textAfter, this.settings.indentSize, tp);
+		const newLine = buildLine(promoted, parsed.textAfter, this.settings);
 
 		const oldNumberEnd = lineObj.from + parsed.leadingWhitespace.length + parsed.rawNumber.length;
-		const newIndent = indentForSegments(promoted, this.settings.indentSize);
+		const newIndent = indentForSegments(promoted, this.settings);
 		const newNumberEnd = lineObj.from + newIndent.length + formatDecimalNumber(promoted, tp).length;
 		const cursorOffset = sel.head - oldNumberEnd;
 		const newCursor = Math.max(newNumberEnd, newNumberEnd + cursorOffset);
@@ -363,7 +382,7 @@ export default class DecimatorPlugin extends Plugin {
 
 		for (let i = currentLineNumber - 1; i >= 1; i--) {
 			const line = doc.line(i);
-			const p = parseDecimalNumber(line.text);
+			const p = parseDecimalNumber(line.text, this.settings.topLevelNumbers);
 			if (!p) continue;
 
 			if (p.segments.length === targetSegmentCount) {
@@ -377,7 +396,7 @@ export default class DecimatorPlugin extends Plugin {
 		// We go up from the current line's segments: take the parent prefix and increment
 		// the last segment of that prefix
 		const currentLine = doc.line(currentLineNumber);
-		const currentParsed = parseDecimalNumber(currentLine.text);
+		const currentParsed = parseDecimalNumber(currentLine.text, this.settings.topLevelNumbers);
 		if (currentParsed) {
 			const parent = currentParsed.segments.slice(0, targetSegmentCount);
 			parent[parent.length - 1]++;
@@ -409,7 +428,7 @@ export default class DecimatorPlugin extends Plugin {
 		// Check if the user just typed a space after a decimal number
 		const sel = update.state.selection.main;
 		const lineObj = update.state.doc.lineAt(sel.head);
-		const parsed = parseDecimalNumber(lineObj.text);
+		const parsed = parseDecimalNumber(lineObj.text, this.settings.topLevelNumbers);
 		if (!parsed) return;
 
 		// Only auto-indent if the space was just typed (cursor is right after "number ")
@@ -420,7 +439,7 @@ export default class DecimatorPlugin extends Plugin {
 		if (parsed.textAfter !== " " || sel.head !== expectedCursorPos) return;
 
 		// Check if indentation already matches
-		const correctIndent = indentForSegments(parsed.segments, this.settings.indentSize);
+		const correctIndent = indentForSegments(parsed.segments, this.settings);
 		if (parsed.leadingWhitespace === correctIndent) return;
 
 		// Fix the indentation. Dispatching synchronously from an update listener
@@ -453,7 +472,6 @@ export default class DecimatorPlugin extends Plugin {
 	// ─────────────────────────────────────────────────────────────────
 
 	private reindentFile(editor: Editor): void {
-		const tp = this.settings.trailingPeriod;
 		const lineCount = editor.lineCount();
 
 		// Walk top to bottom, tracking the expected number path for the current
@@ -466,7 +484,7 @@ export default class DecimatorPlugin extends Plugin {
 			const lineText = editor.getLine(i);
 			if (lineText.trim().length === 0) continue;
 
-			const parsed = parseDecimalNumber(lineText);
+			const parsed = parseDecimalNumber(lineText, this.settings.topLevelNumbers);
 			if (!parsed) {
 				counters = null;
 				continue;
@@ -483,7 +501,7 @@ export default class DecimatorPlugin extends Plugin {
 				counters[counters.length - 1]++;
 			}
 
-			const newLine = buildLine(counters, parsed.textAfter, this.settings.indentSize, tp);
+			const newLine = buildLine(counters, parsed.textAfter, this.settings);
 			if (newLine !== lineText) {
 				editor.setLine(i, newLine);
 			}
@@ -571,6 +589,20 @@ class DecimatorSettingTab extends PluginSettingTab {
 					.setValue(this.plugin.settings.trailingPeriod)
 					.onChange(async (value) => {
 						this.plugin.settings.trailingPeriod = value;
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Top-level numbers")
+			.setDesc(
+				'Also manage single top-level numbers ("1" or "1.") as the level above "1.1". Note: when enabled, any line starting with a bare number is treated as a list item — including regular markdown ordered lists ("1. item").'
+			)
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.topLevelNumbers)
+					.onChange(async (value) => {
+						this.plugin.settings.topLevelNumbers = value;
 						await this.plugin.saveSettings();
 					})
 			);
