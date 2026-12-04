@@ -1,15 +1,16 @@
 /**
  * Decimator — Multi-decimal list indentation for Obsidian
  *
- * Automatically indents multi-decimal ordered lists (1.1, 1.2, 1.2.1, etc.)
- * to reflect hierarchical structure. Intercepts Tab/Shift-Tab to promote
- * or demote decimal list items, and Enter to create next siblings.
+ * Numbers and indents multi-decimal lists (1.1, 1.2, 1.2.1, etc.). Enter adds
+ * the next item, Tab/Shift-Tab nest and un-nest, and the numbers below are
+ * renumbered to match.
  */
 
 import {
 	App,
 	Editor,
 	MarkdownView,
+	Menu,
 	Plugin,
 	PluginSettingTab,
 	Setting,
@@ -22,113 +23,24 @@ import {
 	ViewUpdate,
 } from "@codemirror/view";
 
-import { EditorState, Transaction, Prec } from "@codemirror/state";
+import { Prec, TransactionSpec } from "@codemirror/state";
 
-// ─────────────────────────────────────────────────────────────────────
-// SETTINGS
-// ─────────────────────────────────────────────────────────────────────
+import { numberStyler } from "./decorations";
+import { renderDecimalLists } from "./reading";
 
-interface DecimatorSettings {
-	/** Master toggle — allows quick enable/disable without uninstalling. */
-	enabled: boolean;
-
-	/** Indent width in spaces per decimal level. */
-	indentSize: number;
-
-	/** Whether to auto-number the next line when pressing Enter on a decimal list item. */
-	autoNumberOnEnter: boolean;
-
-	/** Whether to auto-adjust indentation when typing decimal numbers. */
-	autoIndent: boolean;
-
-	/** Write numbers with a trailing period: "1.1." instead of "1.1". */
-	trailingPeriod: boolean;
-
-	/**
-	 * Treat single top-level numbers ("1", "1.") as list items one level above
-	 * "1.1". When enabled, any line starting with a bare number is a list item —
-	 * including regular markdown ordered lists.
-	 */
-	topLevelNumbers: boolean;
-}
-
-const DEFAULT_SETTINGS: DecimatorSettings = {
-	enabled: true,
-	indentSize: 4,
-	autoNumberOnEnter: true,
-	autoIndent: true,
-	trailingPeriod: false,
-	topLevelNumbers: false,
-};
-
-// ─────────────────────────────────────────────────────────────────────
-// DECIMAL NUMBER PARSING UTILITIES
-// ─────────────────────────────────────────────────────────────────────
-
-/** Regex: optional leading whitespace, then 2+ dot-separated numbers, an optional trailing period, then a space (or end of line). */
-const DECIMAL_RE = /^(\s*)(\d+(?:\.\d+)+\.?)(\s.*)?$/;
-
-/** Same, but also accepts a single top-level number ("1" or "1."). */
-const DECIMAL_RE_WITH_SINGLE = /^(\s*)(\d+(?:\.\d+)*\.?)(\s.*)?$/;
-
-interface ParsedDecimal {
-	segments: number[];
-	textAfter: string;
-	leadingWhitespace: string;
-	/** The number exactly as it appears in the line, including any trailing period. */
-	rawNumber: string;
-}
-
-/** Parse a line of text to extract a decimal list number, or return null. */
-function parseDecimalNumber(lineText: string, includeTopLevel = false): ParsedDecimal | null {
-	const m = lineText.match(includeTopLevel ? DECIMAL_RE_WITH_SINGLE : DECIMAL_RE);
-	if (!m) return null;
-	return {
-		leadingWhitespace: m[1],
-		rawNumber: m[2],
-		segments: m[2].replace(/\.$/, "").split(".").map(Number),
-		textAfter: m[3] ?? "",
-	};
-}
-
-/** Format segments back into a decimal string, e.g. [1, 2, 3] → "1.2.3" (or "1.2.3." with a trailing period). */
-function formatDecimalNumber(segments: number[], trailingPeriod = false): string {
-	return segments.join(".") + (trailingPeriod ? "." : "");
-}
-
-/**
- * Depth of an item. With top-level numbers enabled, "1" is depth 0 and "1.1"
- * is depth 1; otherwise "1.1" is a top-level item at depth 0.
- */
-function getDepth(segments: number[], settings: DecimatorSettings): number {
-	return settings.topLevelNumbers
-		? segments.length - 1
-		: Math.max(0, segments.length - 2);
-}
-
-/** Increment the last segment: [1,2,3] → [1,2,4] */
-function nextSibling(segments: number[]): number[] {
-	const result = [...segments];
-	result[result.length - 1]++;
-	return result;
-}
-
-/** Append .1 to go deeper: [1,2] → [1,2,1] */
-function demote(segments: number[]): number[] {
-	return [...segments, 1];
-}
-
-/** Build the indentation string for a given set of segments. */
-function indentForSegments(segments: number[], settings: DecimatorSettings): string {
-	return " ".repeat(getDepth(segments, settings) * settings.indentSize);
-}
-
-/** Build a full line from segments, text, and settings. */
-function buildLine(segments: number[], textAfter: string, settings: DecimatorSettings): string {
-	return indentForSegments(segments, settings)
-		+ formatDecimalNumber(segments, settings.trailingPeriod)
-		+ textAfter;
-}
+import {
+	DecimatorSettings,
+	DEFAULT_SETTINGS,
+	parseDecimalNumber,
+	indentForLine,
+	enterSpec,
+	indentSpec,
+	outdentSpec,
+	moveSpec,
+	renumberLines,
+	convertToDecimal,
+	isMarkdownItem,
+} from "./lists";
 
 // ─────────────────────────────────────────────────────────────────────
 // MAIN PLUGIN
@@ -149,10 +61,9 @@ export default class DecimatorPlugin extends Plugin {
 		this.ribbonIconEl = this.addRibbonIcon(
 			"list-ordered",
 			"Decimator",
-			() => {
+			async () => {
 				this.settings.enabled = !this.settings.enabled;
-				this.saveSettings();
-				this.updateRibbonIcon();
+				await this.saveSettings();
 				new Notice(
 					`Decimator ${this.settings.enabled ? "enabled" : "disabled"}`
 				);
@@ -169,30 +80,139 @@ export default class DecimatorPlugin extends Plugin {
 					{ key: "Enter", run: (view) => this.handleEnter(view) },
 					{ key: "Tab", run: (view) => this.handleTab(view) },
 					{ key: "Shift-Tab", run: (view) => this.handleShiftTab(view) },
+					{ key: "Alt-ArrowUp", run: (view) => this.handleMove(view, -1) },
+					{ key: "Alt-ArrowDown", run: (view) => this.handleMove(view, 1) },
 				])
 			),
 			EditorView.updateListener.of((update) => this.handleAutoIndent(update)),
+			numberStyler(() => this.settings),
 		]);
 
+		// Reading view: markdown renders decimal lists flat, so lay them out again
+		this.registerMarkdownPostProcessor((el) => {
+			if (!this.settings.enabled || !this.settings.renderReadingView) return;
+			renderDecimalLists(el, this.settings);
+		});
+
+		// Right-click menu: the actions that apply to the line under the cursor
+		this.registerEvent(
+			this.app.workspace.on("editor-menu", (menu, editor) => this.addMenuItems(menu, editor))
+		);
+
 		// Commands
+		// The key actions as commands too, so they can be given other hotkeys
+		// or added to the mobile toolbar (where there is no Tab key).
+		const itemCommands: [string, string, (view: EditorView) => boolean][] = [
+			["nest-item", "Nest item one level deeper", (view) => this.handleTab(view)],
+			["unnest-item", "Move item one level out", (view) => this.handleShiftTab(view)],
+			["move-item-up", "Move item up", (view) => this.handleMove(view, -1)],
+			["move-item-down", "Move item down", (view) => this.handleMove(view, 1)],
+		];
+		for (const [id, name, run] of itemCommands) {
+			this.addCommand({
+				id,
+				name,
+				editorCallback: (editor: Editor) => {
+					const view = this.editorView(editor);
+					if (view) run(view);
+				},
+			});
+		}
+
 		this.addCommand({
 			id: "reindent-current-file",
 			name: "Renumber and re-indent decimal lists in current file",
-			editorCallback: (editor: Editor, view: MarkdownView) => {
-				if (!this.settings.enabled) {
-					new Notice("Decimator is disabled");
-					return;
-				}
-				this.reindentFile(editor);
-				new Notice("Renumbered and re-indented decimal lists");
+			editorCallback: (editor: Editor) => {
+				this.runRenumber(editor);
 			},
 		});
 
-		console.log("Decimator loaded");
+		this.addCommand({
+			id: "convert-list",
+			name: "Convert bulleted or numbered list to decimal list",
+			editorCallback: (editor: Editor) => {
+				this.runConvert(editor);
+			},
+		});
 	}
 
-	onunload() {
-		console.log("Decimator unloaded");
+	/** Obsidian's Editor wraps the CodeMirror view the key handlers work on. */
+	private editorView(editor: Editor): EditorView | undefined {
+		return (editor as unknown as { cm?: EditorView }).cm;
+	}
+
+	private runRenumber(editor: Editor): void {
+		if (!this.settings.enabled) {
+			new Notice("Decimator is disabled");
+			return;
+		}
+		this.reindentFile(editor);
+		new Notice("Renumbered and re-indented decimal lists");
+	}
+
+	private runConvert(editor: Editor): void {
+		if (!this.settings.enabled) {
+			new Notice("Decimator is disabled");
+			return;
+		}
+		const count = this.convertList(editor);
+		new Notice(
+			count > 0
+				? `Converted ${count} list ${count === 1 ? "item" : "items"}`
+				: "No bulleted or numbered list here. Put the cursor in one, or select the lines to convert."
+		);
+	}
+
+	/**
+	 * Add Decimator's actions to the editor's right-click menu, in a flyout
+	 * under "Decimator". Only the ones
+	 * that apply are shown: item actions on a decimal item, convert on a
+	 * markdown list item or a selection containing one. Elsewhere the menu is
+	 * left alone.
+	 */
+	private addMenuItems(menu: Menu, editor: Editor): void {
+		if (!this.settings.enabled) return;
+
+		const from = editor.getCursor("from").line;
+		const to = editor.getCursor("to").line;
+		let onDecimal = false;
+		let onMarkdown = false;
+		for (let i = from; i <= to; i++) {
+			const text = editor.getLine(i);
+			if (parseDecimalNumber(text, this.settings)) onDecimal = true;
+			else if (isMarkdownItem(text)) onMarkdown = true;
+		}
+		if (!onDecimal && !onMarkdown) return;
+
+		// Group the actions in a "Decimator" flyout. setSubmenu isn't in
+		// Obsidian's typings, so check for it and fall back to listing the
+		// actions directly in the menu.
+		let target = menu;
+		menu.addItem((item) => {
+			item.setSection("decimator").setTitle("Decimator").setIcon("list-ordered");
+			const withSubmenu = item as unknown as { setSubmenu?: () => Menu };
+			if (typeof withSubmenu.setSubmenu === "function") target = withSubmenu.setSubmenu();
+			else item.setIsLabel(true);
+		});
+
+		const add = (title: string, icon: string, run: () => void) => {
+			target.addItem((item) => item.setSection("decimator").setTitle(title).setIcon(icon).onClick(run));
+		};
+		const key = (run: (view: EditorView) => boolean) => () => {
+			const view = this.editorView(editor);
+			if (view) run(view);
+		};
+
+		if (onDecimal) {
+			add("Nest item one level deeper", "indent", key((view) => this.handleTab(view)));
+			add("Move item one level out", "outdent", key((view) => this.handleShiftTab(view)));
+			add("Move item up", "arrow-up", key((view) => this.handleMove(view, -1)));
+			add("Move item down", "arrow-down", key((view) => this.handleMove(view, 1)));
+			add("Renumber and re-indent decimal lists", "list-ordered", () => this.runRenumber(editor));
+		}
+		if (onMarkdown) {
+			add("Convert to decimal list", "list-tree", () => this.runConvert(editor));
+		}
 	}
 
 	async loadSettings() {
@@ -203,8 +223,14 @@ export default class DecimatorPlugin extends Plugin {
 		);
 	}
 
+	/** Persist settings and refresh everything that reads them (ribbon icon, editor styling, reading view). */
 	async saveSettings() {
 		await this.saveData(this.settings);
+		this.updateRibbonIcon();
+		this.app.workspace.updateOptions();
+		for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+			if (leaf.view instanceof MarkdownView) leaf.view.previewMode.rerender(true);
+		}
 	}
 
 	private updateRibbonIcon() {
@@ -219,193 +245,37 @@ export default class DecimatorPlugin extends Plugin {
 	}
 
 	// ─────────────────────────────────────────────────────────────────
-	// ENTER HANDLER
+	// KEY HANDLERS — logic lives in lists.ts
 	// ─────────────────────────────────────────────────────────────────
 
 	private handleEnter(view: EditorView): boolean {
 		if (!this.settings.enabled || !this.settings.autoNumberOnEnter) return false;
-
-		const state = view.state;
-		const sel = state.selection.main;
-		if (!sel.empty) return false;
-
-		const lineObj = state.doc.lineAt(sel.head);
-		const parsed = parseDecimalNumber(lineObj.text, this.settings.topLevelNumbers);
-		if (!parsed) return false;
-
-		const hasContent = parsed.textAfter.trim().length > 0;
-
-		if (!hasContent) {
-			// Empty decimal line (number only) — exit the list: clear the line
-			view.dispatch({
-				changes: { from: lineObj.from, to: lineObj.to, insert: "" },
-			});
-			return true;
-		}
-
-		// Has content — insert a new line with the next sibling number, matching
-		// the current line's indentation so it lands on the same level.
-		const sibling = nextSibling(parsed.segments);
-		const newLineText = "\n" + parsed.leadingWhitespace
-			+ formatDecimalNumber(sibling, this.settings.trailingPeriod) + " ";
-
-		view.dispatch({
-			changes: [
-				{ from: sel.head, insert: newLineText },
-				...this.renumberFollowing(state, lineObj.number, sibling),
-			],
-			selection: { anchor: sel.head + newLineText.length },
-		});
-		return true;
+		return this.apply(view, enterSpec(view.state, this.settings));
 	}
 
-	/**
-	 * Build changes that renumber list items after `afterLineNumber` to make
-	 * room for a newly inserted sibling numbered `inserted`. Following siblings
-	 * at the same level — and descendants of those siblings — get their segment
-	 * at the sibling's level incremented (1.2 → 1.3, 1.2.1 → 1.3.1). Descendants
-	 * of earlier siblings are left alone. Scanning stops when the parent's scope
-	 * ends: a shallower item, an item under a different parent, or non-list text.
-	 */
-	private renumberFollowing(
-		state: EditorState,
-		afterLineNumber: number,
-		inserted: number[]
-	): { from: number; to: number; insert: string }[] {
-		const changes: { from: number; to: number; insert: string }[] = [];
-		const doc = state.doc;
-		const level = inserted.length;
-		const prefix = inserted.slice(0, -1);
-
-		for (let i = afterLineNumber + 1; i <= doc.lines; i++) {
-			const line = doc.line(i);
-			if (line.text.trim().length === 0) continue; // blank lines don't end the list
-			const p = parseDecimalNumber(line.text, this.settings.topLevelNumbers);
-			if (!p) break;
-			if (p.segments.length < level) break; // left the parent's scope
-			if (!prefix.every((v, idx) => p.segments[idx] === v)) break; // different parent
-
-			if (p.segments.length === level || p.segments[level - 1] >= inserted[level - 1]) {
-				const shifted = [...p.segments];
-				shifted[level - 1]++;
-				const numberFrom = line.from + p.leadingWhitespace.length;
-				const numberTo = numberFrom + p.rawNumber.length;
-				changes.push({
-					from: numberFrom,
-					to: numberTo,
-					insert: formatDecimalNumber(shifted, this.settings.trailingPeriod),
-				});
-			}
-		}
-		return changes;
-	}
-
-	// ─────────────────────────────────────────────────────────────────
-	// TAB HANDLER — DEMOTE (go deeper)
-	// ─────────────────────────────────────────────────────────────────
-
+	/** Tab — demote: nest under the previous sibling. */
 	private handleTab(view: EditorView): boolean {
 		if (!this.settings.enabled) return false;
-
-		const state = view.state;
-		const sel = state.selection.main;
-		const lineObj = state.doc.lineAt(sel.head);
-		const parsed = parseDecimalNumber(lineObj.text, this.settings.topLevelNumbers);
-		if (!parsed) return false;
-
-		// Demote: append .1
-		const tp = this.settings.trailingPeriod;
-		const demoted = demote(parsed.segments);
-		const newLine = buildLine(demoted, parsed.textAfter, this.settings);
-
-		// Compute new cursor position: keep it at the same relative offset from the number end
-		const oldNumberEnd = lineObj.from + parsed.leadingWhitespace.length + parsed.rawNumber.length;
-		const newIndent = indentForSegments(demoted, this.settings);
-		const newNumberEnd = lineObj.from + newIndent.length + formatDecimalNumber(demoted, tp).length;
-		const cursorOffset = sel.head - oldNumberEnd;
-		const newCursor = Math.max(newNumberEnd, newNumberEnd + cursorOffset);
-
-		view.dispatch({
-			changes: { from: lineObj.from, to: lineObj.to, insert: newLine },
-			selection: { anchor: Math.min(newCursor, lineObj.from + newLine.length) },
-		});
-		return true;
+		return this.apply(view, indentSpec(view.state, this.settings));
 	}
 
-	// ─────────────────────────────────────────────────────────────────
-	// SHIFT-TAB HANDLER — PROMOTE (go shallower)
-	// ─────────────────────────────────────────────────────────────────
-
+	/** Shift-Tab — promote: become the parent's next sibling. */
 	private handleShiftTab(view: EditorView): boolean {
 		if (!this.settings.enabled) return false;
-
-		const state = view.state;
-		const sel = state.selection.main;
-		const lineObj = state.doc.lineAt(sel.head);
-		const parsed = parseDecimalNumber(lineObj.text, this.settings.topLevelNumbers);
-		if (!parsed) return false;
-
-		// Can't promote past the minimum depth (1 segment with top-level numbers, else 2)
-		const minSegments = this.settings.topLevelNumbers ? 1 : 2;
-		if (parsed.segments.length <= minSegments) return false;
-
-		// Remove last segment to get the target depth's prefix
-		const parentSegments = parsed.segments.slice(0, -1);
-		const targetDepth = parentSegments.length; // number of segments at target level
-
-		// Scan backward to find the last item at the target depth
-		const promoted = this.findPromotedNumber(view, lineObj.number, targetDepth);
-
-		const tp = this.settings.trailingPeriod;
-		const newLine = buildLine(promoted, parsed.textAfter, this.settings);
-
-		const oldNumberEnd = lineObj.from + parsed.leadingWhitespace.length + parsed.rawNumber.length;
-		const newIndent = indentForSegments(promoted, this.settings);
-		const newNumberEnd = lineObj.from + newIndent.length + formatDecimalNumber(promoted, tp).length;
-		const cursorOffset = sel.head - oldNumberEnd;
-		const newCursor = Math.max(newNumberEnd, newNumberEnd + cursorOffset);
-
-		view.dispatch({
-			changes: { from: lineObj.from, to: lineObj.to, insert: newLine },
-			selection: { anchor: Math.min(newCursor, lineObj.from + newLine.length) },
-		});
-		return true;
+		return this.apply(view, outdentSpec(view.state, this.settings));
 	}
 
-	/**
-	 * Scan backward from the current line to find the last decimal number
-	 * at the target depth (number of segments). Increment its last segment
-	 * to produce the promoted number.
-	 */
-	private findPromotedNumber(view: EditorView, currentLineNumber: number, targetSegmentCount: number): number[] {
-		const doc = view.state.doc;
+	/** Alt-Up / Alt-Down — swap the item and its subtree with the sibling above or below. */
+	private handleMove(view: EditorView, dir: -1 | 1): boolean {
+		if (!this.settings.enabled) return false;
+		return this.apply(view, moveSpec(view.state, this.settings, dir));
+	}
 
-		for (let i = currentLineNumber - 1; i >= 1; i--) {
-			const line = doc.line(i);
-			const p = parseDecimalNumber(line.text, this.settings.topLevelNumbers);
-			if (!p) continue;
-
-			if (p.segments.length === targetSegmentCount) {
-				// Found a sibling at the target depth — increment last segment
-				return nextSibling(p.segments);
-			}
-		}
-
-		// No prior sibling found at that depth — derive from parent
-		// e.g. promoting 1.1.1 when nothing at depth 2 exists above → use [1, 2]
-		// We go up from the current line's segments: take the parent prefix and increment
-		// the last segment of that prefix
-		const currentLine = doc.line(currentLineNumber);
-		const currentParsed = parseDecimalNumber(currentLine.text, this.settings.topLevelNumbers);
-		if (currentParsed) {
-			const parent = currentParsed.segments.slice(0, targetSegmentCount);
-			parent[parent.length - 1]++;
-			return parent;
-		}
-
-		// Fallback (shouldn't happen)
-		const fallback = new Array(targetSegmentCount).fill(1);
-		return fallback;
+	/** Dispatch a key action's transaction. Null means the line isn't ours — let the key fall through. */
+	private apply(view: EditorView, spec: TransactionSpec | null): boolean {
+		if (!spec) return false;
+		if (spec.changes) view.dispatch({ ...spec, scrollIntoView: true });
+		return true;
 	}
 
 	// ─────────────────────────────────────────────────────────────────
@@ -428,7 +298,7 @@ export default class DecimatorPlugin extends Plugin {
 		// Check if the user just typed a space after a decimal number
 		const sel = update.state.selection.main;
 		const lineObj = update.state.doc.lineAt(sel.head);
-		const parsed = parseDecimalNumber(lineObj.text, this.settings.topLevelNumbers);
+		const parsed = parseDecimalNumber(lineObj.text, this.settings);
 		if (!parsed) return;
 
 		// Only auto-indent if the space was just typed (cursor is right after "number ")
@@ -439,17 +309,15 @@ export default class DecimatorPlugin extends Plugin {
 		if (parsed.textAfter !== " " || sel.head !== expectedCursorPos) return;
 
 		// Check if indentation already matches
-		const correctIndent = indentForSegments(parsed.segments, this.settings);
+		const correctIndent = indentForLine(update.state.doc, lineObj.number, parsed, this.settings);
 		if (parsed.leadingWhitespace === correctIndent) return;
 
-		// Fix the indentation. Dispatching synchronously from an update listener
-		// throws ("update in progress"), so defer to a microtask and re-verify
-		// the line is unchanged before applying.
+		// Fix the indentation only — the number stays as typed. Dispatching
+		// synchronously from an update listener throws ("update in progress"),
+		// so defer to a microtask and re-verify the line is unchanged before applying.
 		const view = update.view;
 		const lineFrom = lineObj.from;
 		const lineText = lineObj.text;
-		const tp = this.settings.trailingPeriod;
-		const newLine = correctIndent + formatDecimalNumber(parsed.segments, tp) + parsed.textAfter;
 
 		queueMicrotask(() => {
 			const doc = view.state.doc;
@@ -457,12 +325,9 @@ export default class DecimatorPlugin extends Plugin {
 			const line = doc.lineAt(lineFrom);
 			if (line.from !== lineFrom || line.text !== lineText) return;
 
-			const newCursorPos = line.from + correctIndent.length
-				+ formatDecimalNumber(parsed.segments, tp).length + 1;
-
 			view.dispatch({
-				changes: { from: line.from, to: line.to, insert: newLine },
-				selection: { anchor: newCursorPos },
+				changes: { from: line.from, to: line.from + parsed.leadingWhitespace.length, insert: correctIndent },
+				selection: { anchor: line.from + correctIndent.length + parsed.rawNumber.length + 1 },
 			});
 		});
 	}
@@ -472,40 +337,51 @@ export default class DecimatorPlugin extends Plugin {
 	// ─────────────────────────────────────────────────────────────────
 
 	private reindentFile(editor: Editor): void {
-		const lineCount = editor.lineCount();
+		const lines: string[] = [];
+		for (let i = 0; i < editor.lineCount(); i++) lines.push(editor.getLine(i));
+		this.replaceLines(editor, 0, lines, renumberLines(lines, this.settings));
+	}
 
-		// Walk top to bottom, tracking the expected number path for the current
-		// contiguous list block. The first item of a block anchors the numbering
-		// (a block starting at 2.1 stays 2.x); everything after it is renumbered
-		// sequentially. Non-list text ends a block; blank lines don't.
-		let counters: number[] | null = null;
+	/** Rewrite the changed lines (indexed from `firstLine`) as one edit, so a single undo reverts them. */
+	private replaceLines(editor: Editor, firstLine: number, lines: string[], changed: { index: number; text: string }[]): void {
+		if (changed.length === 0) return;
+		editor.transaction({
+			changes: changed.map(({ index, text }) => ({
+				from: { line: firstLine + index, ch: 0 },
+				to: { line: firstLine + index, ch: lines[index].length },
+				text,
+			})),
+		});
+	}
 
-		for (let i = 0; i < lineCount; i++) {
-			const lineText = editor.getLine(i);
-			if (lineText.trim().length === 0) continue;
+	// ─────────────────────────────────────────────────────────────────
+	// CONVERT MARKDOWN LIST COMMAND
+	// ─────────────────────────────────────────────────────────────────
 
-			const parsed = parseDecimalNumber(lineText, this.settings.topLevelNumbers);
-			if (!parsed) {
-				counters = null;
-				continue;
-			}
+	/**
+	 * Convert the selected lines, or with no selection the bulleted/numbered
+	 * list around the cursor, to a decimal list. Returns how many items changed.
+	 */
+	private convertList(editor: Editor): number {
+		let first = editor.getCursor("from").line;
+		let last = editor.getCursor("to").line;
 
-			if (counters === null) {
-				counters = [...parsed.segments];
-			} else if (parsed.segments.length > counters.length) {
-				// Descend — one level at a time, however deep the line claims to be
-				counters = [...counters, 1];
-			} else {
-				// Sibling at this or an ancestor level — pop to that level, increment
-				counters = counters.slice(0, parsed.segments.length);
-				counters[counters.length - 1]++;
-			}
-
-			const newLine = buildLine(counters, parsed.textAfter, this.settings);
-			if (newLine !== lineText) {
-				editor.setLine(i, newLine);
-			}
+		if (!editor.somethingSelected()) {
+			if (!isMarkdownItem(editor.getLine(first))) return 0;
+			// Grow over the whole list: its items, and blank lines between them
+			const inList = (line: number) => {
+				const text = editor.getLine(line);
+				return isMarkdownItem(text) || text.trim().length === 0;
+			};
+			while (first > 0 && inList(first - 1)) first--;
+			while (last < editor.lineCount() - 1 && inList(last + 1)) last++;
 		}
+
+		const lines: string[] = [];
+		for (let i = first; i <= last; i++) lines.push(editor.getLine(i));
+		const changed = convertToDecimal(lines, this.settings);
+		this.replaceLines(editor, first, lines, changed);
+		return changed.length;
 	}
 }
 
@@ -546,7 +422,7 @@ class DecimatorSettingTab extends PluginSettingTab {
 					.addOption("4", "4 spaces")
 					.setValue(String(this.plugin.settings.indentSize))
 					.onChange(async (value) => {
-						this.plugin.settings.indentSize = parseInt(value);
+						this.plugin.settings.indentSize = parseInt(value, 10);
 						await this.plugin.saveSettings();
 					})
 			);
@@ -580,6 +456,23 @@ class DecimatorSettingTab extends PluginSettingTab {
 			);
 
 		new Setting(containerEl)
+			.setName("Sub-levels start at")
+			.setDesc(
+				'The number a new sub-level begins with: Tab on an item under "2" gives "2.1" or "2.0". "Match the list" uses 0 when the items around it are numbered from 0, otherwise 1. The renumber command applies this to existing sub-levels too.'
+			)
+			.addDropdown((dropdown) =>
+				dropdown
+					.addOption("1", "1 (2.1, 2.2, …)")
+					.addOption("0", "0 (2.0, 2.1, …)")
+					.addOption("auto", "Match the list")
+					.setValue(this.plugin.settings.subLevelStart)
+					.onChange(async (value) => {
+						this.plugin.settings.subLevelStart = value as DecimatorSettings["subLevelStart"];
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
 			.setName("Trailing period")
 			.setDesc(
 				'Write numbers with a trailing period ("1.1." instead of "1.1"). Existing numbers convert as they are edited, or all at once with the renumber command.'
@@ -594,15 +487,57 @@ class DecimatorSettingTab extends PluginSettingTab {
 			);
 
 		new Setting(containerEl)
+			.setName("Style numbers like list markers")
+			.setDesc(
+				'Color decimal numbers ("1.1") like Obsidian colors markdown list numbers ("1."), so every level looks the same. Changes how notes are displayed, not their contents.'
+			)
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.styleNumbers)
+					.onChange(async (value) => {
+						this.plugin.settings.styleNumbers = value;
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Render in reading view")
+			.setDesc(
+				'Indent decimal lists in reading view. "1.1" isn\'t markdown list syntax, so without this reading view shows the items as plain lines with no indentation. Changes how notes are displayed, not their contents.'
+			)
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.renderReadingView)
+					.onChange(async (value) => {
+						this.plugin.settings.renderReadingView = value;
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
 			.setName("Top-level numbers")
 			.setDesc(
-				'Also manage single top-level numbers ("1" or "1.") as the level above "1.1". Note: when enabled, any line starting with a bare number is treated as a list item — including regular markdown ordered lists ("1. item").'
+				'Also manage single numbers ("1" or "1.") as the level above "1.1". Turning this on doesn\'t change any notes, but from then on Enter, Tab, Shift-Tab and the renumber command treat unindented markdown numbered lists ("1. item") as Decimator lists — Tab on "2. item" gives "1.1". Indented (nested) markdown lists are left alone.'
 			)
 			.addToggle((toggle) =>
 				toggle
 					.setValue(this.plugin.settings.topLevelNumbers)
 					.onChange(async (value) => {
 						this.plugin.settings.topLevelNumbers = value;
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Letter roots")
+			.setDesc(
+				'Also manage numbers with an uppercase letter root ("A1.2.3"), for index notes. The letters stay as they are; Enter, Tab and Shift-Tab change only the numbers, and each root ("A", "B", …) is its own list. With top-level numbers on, "A1" is the top level.'
+			)
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.letterRoots)
+					.onChange(async (value) => {
+						this.plugin.settings.letterRoots = value;
 						await this.plugin.saveSettings();
 					})
 			);

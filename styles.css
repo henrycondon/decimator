@@ -3,3 +3,17 @@
 .decimator-disabled {
 	opacity: 0.3;
 }
+
+/* Match Obsidian's markdown list markers */
+.decimator-number {
+	color: var(--list-marker-color);
+}
+
+/* Reading view: one decimal item per line, indented by its depth */
+.decimator-line {
+	display: block;
+}
+
+.decimator-item {
+	padding-left: var(--decimator-indent, 0);
+}
