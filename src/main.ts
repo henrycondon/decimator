@@ -14,6 +14,7 @@ import {
 	Plugin,
 	PluginSettingTab,
 	Setting,
+	SettingDefinitionItem,
 	Notice,
 } from "obsidian";
 
@@ -216,11 +217,8 @@ export default class DecimatorPlugin extends Plugin {
 	}
 
 	async loadSettings() {
-		this.settings = Object.assign(
-			{},
-			DEFAULT_SETTINGS,
-			await this.loadData()
-		);
+		const saved = (await this.loadData()) as Partial<DecimatorSettings> | null;
+		this.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
 	}
 
 	/** Persist settings and refresh everything that reads them (ribbon icon, editor styling, reading view). */
@@ -389,6 +387,8 @@ export default class DecimatorPlugin extends Plugin {
 // SETTINGS TAB
 // ─────────────────────────────────────────────────────────────────────
 
+type SettingKey = keyof DecimatorSettings;
+
 class DecimatorSettingTab extends PluginSettingTab {
 	plugin: DecimatorPlugin;
 
@@ -397,149 +397,107 @@ class DecimatorSettingTab extends PluginSettingTab {
 		this.plugin = plugin;
 	}
 
+	/**
+	 * The settings, declared once. Obsidian 1.13+ renders the tab from these
+	 * and indexes them for settings search; older versions use display().
+	 */
+	getSettingDefinitions(): SettingDefinitionItem<SettingKey>[] {
+		return [
+			{
+				name: "Enabled",
+				desc: "Toggle Decimator on or off",
+				control: { type: "toggle", key: "enabled" },
+			},
+			{
+				name: "Indent size",
+				desc: "Number of spaces per decimal level",
+				control: { type: "dropdown", key: "indentSize", options: { "2": "2 spaces", "4": "4 spaces" } },
+			},
+			{
+				name: "Auto-number on Enter",
+				desc: "When pressing Enter at the end of a decimal list item, automatically insert the next sibling number",
+				control: { type: "toggle", key: "autoNumberOnEnter" },
+			},
+			{
+				name: "Auto-indent",
+				desc: "Automatically adjust indentation when typing a space after a decimal number",
+				control: { type: "toggle", key: "autoIndent" },
+			},
+			{
+				name: "Sub-levels start at",
+				desc: 'The number a new sub-level begins with: Tab on an item under "2" gives "2.1" or "2.0". "Match the list" uses 0 when the items around it are numbered from 0, otherwise 1. The renumber command applies this to existing sub-levels too.',
+				control: {
+					type: "dropdown",
+					key: "subLevelStart",
+					options: { "0": "0 (2.0, 2.1, …)", "1": "1 (2.1, 2.2, …)", auto: "Match the list" },
+				},
+			},
+			{
+				name: "Trailing period",
+				desc: 'Write numbers with a trailing period ("1.1." instead of "1.1"). Existing numbers convert as they are edited, or all at once with the renumber command.',
+				control: { type: "toggle", key: "trailingPeriod" },
+			},
+			{
+				name: "Style numbers like list markers",
+				desc: 'Color decimal numbers ("1.1") like Obsidian colors markdown list numbers ("1."), so every level looks the same. Changes how notes are displayed, not their contents.',
+				control: { type: "toggle", key: "styleNumbers" },
+			},
+			{
+				name: "Render in reading view",
+				desc: 'Indent decimal lists in reading view. "1.1" isn\'t markdown list syntax, so without this reading view shows the items as plain lines with no indentation. Changes how notes are displayed, not their contents.',
+				control: { type: "toggle", key: "renderReadingView" },
+			},
+			{
+				name: "Top-level numbers",
+				desc: 'Also manage single numbers ("1" or "1.") as the level above "1.1". Turning this on doesn\'t change any notes, but from then on Enter, Tab, Shift-Tab and the renumber command treat unindented markdown numbered lists ("1. item") as Decimator lists — Tab on "2. item" gives "1.1". Indented (nested) markdown lists are left alone.',
+				control: { type: "toggle", key: "topLevelNumbers" },
+			},
+			{
+				name: "Letter roots",
+				desc: 'Also manage numbers with an uppercase letter root ("A1.2.3"), for index notes. The letters stay as they are; Enter, Tab and Shift-Tab change only the numbers, and each root ("A", "B", …) is its own list. With top-level numbers on, "A1" is the top level.',
+				control: { type: "toggle", key: "letterRoots" },
+			},
+		];
+	}
+
+	/** Dropdowns work in strings; the indent size is stored as a number. */
+	getControlValue(key: string): unknown {
+		const value = this.plugin.settings[key as SettingKey];
+		return key === "indentSize" ? String(value) : value;
+	}
+
+	async setControlValue(key: string, value: unknown): Promise<void> {
+		const settings: Record<string, unknown> = { ...this.plugin.settings };
+		settings[key] = key === "indentSize" ? parseInt(String(value), 10) : value;
+		this.plugin.settings = settings as unknown as DecimatorSettings;
+		await this.plugin.saveSettings();
+	}
+
+	/** Fallback for Obsidian before 1.13, which doesn't render the definitions itself. */
 	display(): void {
 		const { containerEl } = this;
 		containerEl.empty();
 
-		new Setting(containerEl)
-			.setName("Enabled")
-			.setDesc("Toggle Decimator on or off")
-			.addToggle((toggle) =>
-				toggle
-					.setValue(this.plugin.settings.enabled)
-					.onChange(async (value) => {
-						this.plugin.settings.enabled = value;
-						await this.plugin.saveSettings();
-					})
-			);
+		for (const item of this.getSettingDefinitions()) {
+			if (!("control" in item) || !item.control) continue;
+			const control = item.control;
+			const setting = new Setting(containerEl).setName(item.name);
+			if (item.desc) setting.setDesc(item.desc);
 
-		new Setting(containerEl)
-			.setName("Indent size")
-			.setDesc("Number of spaces per decimal level")
-			.addDropdown((dropdown) =>
-				dropdown
-					.addOption("2", "2 spaces")
-					.addOption("4", "4 spaces")
-					.setValue(String(this.plugin.settings.indentSize))
-					.onChange(async (value) => {
-						this.plugin.settings.indentSize = parseInt(value, 10);
-						await this.plugin.saveSettings();
-					})
-			);
-
-		new Setting(containerEl)
-			.setName("Auto-number on Enter")
-			.setDesc(
-				"When pressing Enter at the end of a decimal list item, automatically insert the next sibling number"
-			)
-			.addToggle((toggle) =>
-				toggle
-					.setValue(this.plugin.settings.autoNumberOnEnter)
-					.onChange(async (value) => {
-						this.plugin.settings.autoNumberOnEnter = value;
-						await this.plugin.saveSettings();
-					})
-			);
-
-		new Setting(containerEl)
-			.setName("Auto-indent")
-			.setDesc(
-				"Automatically adjust indentation when typing a space after a decimal number"
-			)
-			.addToggle((toggle) =>
-				toggle
-					.setValue(this.plugin.settings.autoIndent)
-					.onChange(async (value) => {
-						this.plugin.settings.autoIndent = value;
-						await this.plugin.saveSettings();
-					})
-			);
-
-		new Setting(containerEl)
-			.setName("Sub-levels start at")
-			.setDesc(
-				'The number a new sub-level begins with: Tab on an item under "2" gives "2.1" or "2.0". "Match the list" uses 0 when the items around it are numbered from 0, otherwise 1. The renumber command applies this to existing sub-levels too.'
-			)
-			.addDropdown((dropdown) =>
-				dropdown
-					.addOption("1", "1 (2.1, 2.2, …)")
-					.addOption("0", "0 (2.0, 2.1, …)")
-					.addOption("auto", "Match the list")
-					.setValue(this.plugin.settings.subLevelStart)
-					.onChange(async (value) => {
-						this.plugin.settings.subLevelStart = value as DecimatorSettings["subLevelStart"];
-						await this.plugin.saveSettings();
-					})
-			);
-
-		new Setting(containerEl)
-			.setName("Trailing period")
-			.setDesc(
-				'Write numbers with a trailing period ("1.1." instead of "1.1"). Existing numbers convert as they are edited, or all at once with the renumber command.'
-			)
-			.addToggle((toggle) =>
-				toggle
-					.setValue(this.plugin.settings.trailingPeriod)
-					.onChange(async (value) => {
-						this.plugin.settings.trailingPeriod = value;
-						await this.plugin.saveSettings();
-					})
-			);
-
-		new Setting(containerEl)
-			.setName("Style numbers like list markers")
-			.setDesc(
-				'Color decimal numbers ("1.1") like Obsidian colors markdown list numbers ("1."), so every level looks the same. Changes how notes are displayed, not their contents.'
-			)
-			.addToggle((toggle) =>
-				toggle
-					.setValue(this.plugin.settings.styleNumbers)
-					.onChange(async (value) => {
-						this.plugin.settings.styleNumbers = value;
-						await this.plugin.saveSettings();
-					})
-			);
-
-		new Setting(containerEl)
-			.setName("Render in reading view")
-			.setDesc(
-				'Indent decimal lists in reading view. "1.1" isn\'t markdown list syntax, so without this reading view shows the items as plain lines with no indentation. Changes how notes are displayed, not their contents.'
-			)
-			.addToggle((toggle) =>
-				toggle
-					.setValue(this.plugin.settings.renderReadingView)
-					.onChange(async (value) => {
-						this.plugin.settings.renderReadingView = value;
-						await this.plugin.saveSettings();
-					})
-			);
-
-		new Setting(containerEl)
-			.setName("Top-level numbers")
-			.setDesc(
-				'Also manage single numbers ("1" or "1.") as the level above "1.1". Turning this on doesn\'t change any notes, but from then on Enter, Tab, Shift-Tab and the renumber command treat unindented markdown numbered lists ("1. item") as Decimator lists — Tab on "2. item" gives "1.1". Indented (nested) markdown lists are left alone.'
-			)
-			.addToggle((toggle) =>
-				toggle
-					.setValue(this.plugin.settings.topLevelNumbers)
-					.onChange(async (value) => {
-						this.plugin.settings.topLevelNumbers = value;
-						await this.plugin.saveSettings();
-					})
-			);
-
-		new Setting(containerEl)
-			.setName("Letter roots")
-			.setDesc(
-				'Also manage numbers with an uppercase letter root ("A1.2.3"), for index notes. The letters stay as they are; Enter, Tab and Shift-Tab change only the numbers, and each root ("A", "B", …) is its own list. With top-level numbers on, "A1" is the top level.'
-			)
-			.addToggle((toggle) =>
-				toggle
-					.setValue(this.plugin.settings.letterRoots)
-					.onChange(async (value) => {
-						this.plugin.settings.letterRoots = value;
-						await this.plugin.saveSettings();
-					})
-			);
+			if (control.type === "toggle") {
+				setting.addToggle((toggle) =>
+					toggle
+						.setValue(this.getControlValue(control.key) === true)
+						.onChange((value) => this.setControlValue(control.key, value))
+				);
+			} else if (control.type === "dropdown") {
+				setting.addDropdown((dropdown) =>
+					dropdown
+						.addOptions(control.options)
+						.setValue(String(this.getControlValue(control.key)))
+						.onChange((value) => this.setControlValue(control.key, value))
+				);
+			}
+		}
 	}
 }

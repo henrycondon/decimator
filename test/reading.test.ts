@@ -12,6 +12,12 @@ import { renderDecimalLists } from "../src/reading";
 
 const dom = new JSDOM("<!doctype html><body></body>");
 (globalThis as Record<string, unknown>).Node = dom.window.Node;
+// Stand-in for Obsidian's global createSpan helper
+(globalThis as Record<string, unknown>).createSpan = (options: { cls: string }) => {
+	const span = dom.window.document.createElement("span");
+	span.className = options.cls;
+	return span;
+};
 
 /** Render `html` (one reading-view section) and describe each resulting line as "indent|text". */
 function render(html: string, overrides: Partial<DecimatorSettings> = {}): { lines: string[]; el: HTMLElement } {

@@ -4,7 +4,8 @@
  * whitespace: reading view shows the items flat. This puts each item back on
  * its own line, indented by its depth, with the number styled like the editor.
  *
- * Plain DOM only (no Obsidian helpers), so it can be tested outside the app.
+ * Uses only the DOM and Obsidian's global createSpan helper, so it can be
+ * tested outside the app with a stand-in for that helper.
  */
 
 import { DecimatorSettings, ParsedDecimal, parseDecimalNumber } from "./lists";
@@ -68,13 +69,12 @@ function styleNumber(line: RenderedLine, parsed: ParsedDecimal): void {
 	if (!first || first.nodeType !== Node.TEXT_NODE) return;
 
 	const text = first as Text;
-	const start = text.data.length - text.data.trimStart().length;
-	if (!text.data.startsWith(parsed.rawNumber, start)) return;
+	const start = text.data.search(/\S/);
+	if (start === -1 || !text.data.startsWith(parsed.rawNumber, start)) return;
 
 	const number = start > 0 ? text.splitText(start) : text;
 	number.splitText(parsed.rawNumber.length);
-	const span = number.ownerDocument.createElement("span");
-	span.className = "decimator-number";
+	const span = createSpan({ cls: "decimator-number" });
 	number.replaceWith(span);
 	span.appendChild(number);
 }
@@ -96,8 +96,7 @@ function renderContainer(container: HTMLElement, settings: DecimatorSettings): v
 		line.lineBreak?.parentNode?.removeChild(line.lineBreak);
 		if (line.nodes.length === 0) return;
 
-		const wrapper = container.ownerDocument.createElement("span");
-		wrapper.className = "decimator-line";
+		const wrapper = createSpan({ cls: "decimator-line" });
 		container.insertBefore(wrapper, line.nodes[0]);
 		for (const node of line.nodes) wrapper.appendChild(node);
 

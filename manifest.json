@@ -1,7 +1,7 @@
 {
 	"id": "decimator",
 	"name": "Decimator",
-	"version": "1.1.0",
+	"version": "1.1.1",
 	"minAppVersion": "1.5.0",
 	"description": "Number and indent multi-decimal lists (1.1, 1.2, 1.2.1) as you type. Enter adds the next item, Tab and Shift-Tab nest and un-nest, and everything below renumbers to match.",
 	"author": "Henry Condon",

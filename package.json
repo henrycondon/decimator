@@ -1,6 +1,6 @@
 {
 	"name": "decimator",
-	"version": "1.1.0",
+	"version": "1.1.1",
 	"description": "Obsidian plugin for multi-decimal list numbering and indentation",
 	"main": "main.js",
 	"scripts": {
@@ -9,12 +9,19 @@
 		"typecheck": "tsc --noEmit --skipLibCheck",
 		"test": "node test/run.mjs"
 	},
-	"keywords": ["obsidian", "plugin", "list", "indentation", "outline"],
+	"keywords": [
+		"obsidian",
+		"plugin",
+		"list",
+		"indentation",
+		"outline"
+	],
 	"license": "MIT",
 	"devDependencies": {
+		"@codemirror/state": "^6.7.6",
+		"@codemirror/view": "^6.43.13",
 		"@types/jsdom": "^30.0.0",
 		"@types/node": "^22.0.0",
-		"builtin-modules": "^4.0.0",
 		"esbuild": "^0.25.0",
 		"jsdom": "^29.1.1",
 		"obsidian": "latest",
